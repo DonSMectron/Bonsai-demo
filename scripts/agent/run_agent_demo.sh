@@ -20,6 +20,11 @@
 #   AGENT_CTX        declared context in the Hermes config (default 131072; must be <= the server's -c)
 #   AGENT_WORKSPACE_ROOT  absolute workspace root (default: bonsai-agent under the system temp directory)
 #   AGENT_HOME_ROOT  where the run's private HERMES_HOME is created (default: agent-runs/, i.e. <run>/home)
+#   AGENT_MAX_TURNS  tool-call limit written into the run's Hermes config (default: game 150 from its config, others 90)
+#   AGENT_COMPACT_THRESHOLD  compression.threshold written into the run's Hermes config (default: the config file's)
+#   AGENT_RESEED     1 (default) = with AGENT_TRACE=1 the proxy gives a request that the patched Hermes marks as an
+#                    empty-reply resample (header X-Agent-Resample) a different seed, so the resample can differ;
+#                    unmarked requests always keep their seed; 0 = off
 #
 # The working directory path, model id and skill list are part of the system prompt Hermes builds.
 # The workspace is portable rather than tied to the recording machine. The run name, model alias
@@ -34,7 +39,7 @@
 #   tail -f agent-runs/<name>/stdout.log  (wc -l agent-runs/<name>/wire.jsonl with AGENT_TRACE=1); the deliverable
 #   lands in agent-runs/<name>/workspace/.
 set -euo pipefail
-MODE=${1:?round0 | feedback <prev-run> <feedback.md> [name] | task <task.md> [name]}
+MODE=${1:?round0 | feedback <prev-run> <feedback.md> [name] | task <task.md> [name] | game <name> [run-name]}
 A="$(cd "$(dirname "$0")" && pwd)"; DEMO_DIR="$(cd "$A/../.." && pwd)"
 VENV="$DEMO_DIR/.venv-hermes"; [ -x "$VENV/bin/python" ] || { echo "run ./scripts/agent/install_hermes.sh first"; exit 1; }
 UP="${AGENT_UPSTREAM:-127.0.0.1:8080}"; UPH=${UP%:*}; UPP=${UP##*:}
@@ -42,6 +47,16 @@ case "$MODE" in
   round0)   TASK="$DEMO_DIR/demos/skateboard/skate-runner/prompts/round0.md"; NAME=${2:-sk16_skateboard_1}; SEED_DIR=""; CFG_DEFAULT=hermes-config-round0.yaml ;;
   feedback) PREV=${2:?previous run dir}; TASK=${3:?feedback .md}; NAME=${4:-$(basename "$PREV")_fb}; SEED_DIR="$PREV/workspace"; CFG_DEFAULT=hermes-config-feedback.yaml ;;
   task)     TASK=${2:?task .md}; NAME=${3:-task_$(date +%Y%m%dT%H%M%S)}; SEED_DIR=""; CFG_DEFAULT=hermes-config-round0.yaml ;;
+  game)     G=${2:?game name, one of: $(ls "$DEMO_DIR/demos/games" | grep -v README | tr '\n' ' ')}; TASK="$DEMO_DIR/demos/games/$G/prompt.md"
+            NAME=${3:-${G}_$(date +%Y%m%dT%H%M%S)}; SEED_DIR=""; CFG_DEFAULT=hermes-config-games.yaml
+            # the game setting: 262144 context, reasoning kept across turns (needs the proxy), xhigh, empty-reply
+            # resample and cut tool-call recovery (patched Hermes). Each can be overridden with the variable named here;
+            # demos/games/README.md lists the overrides that reproduce the settings of each published game.
+            : "${AGENT_CTX:=262144}"; : "${AGENT_PRESERVE:=1}"; : "${AGENT_EFFORT:=xhigh}"; : "${HERMES_EMPTY_RECOVERY:=resample}"
+            : "${HERMES_PRISM_CUT_RECOVERY:=1}"
+            GAME_MAXTOK_FROM_SERVER=1   # per-reply cap = the game profile's -n (game16 49152, game48 65536), in the config
+            AGENT_TRACE=1               # and on every request (by the proxy); see the max_tokens note below
+            export HERMES_EMPTY_RECOVERY HERMES_PRISM_CUT_RECOVERY ;;
   *) echo "unknown mode $MODE"; exit 1 ;;
 esac
 CFG="${AGENT_CONFIG:-$A/$CFG_DEFAULT}"
@@ -54,7 +69,10 @@ RUN="$DEMO_DIR/agent-runs/$NAME"; { [ -e "$RUN" ] || [ -L "$RUN" ]; } && { echo 
 [ -f "$TASK" ] && [ -r "$TASK" ] || { echo "ABORT: task is not a readable file: $TASK"; exit 1; }
 [ -f "$CFG" ] && [ -r "$CFG" ] || { echo "ABORT: config is not a readable file: $CFG"; exit 1; }
 [ -z "$SEED_DIR" ] || [ -d "$SEED_DIR" ] || { echo "ABORT: previous workspace is missing: $SEED_DIR"; exit 1; }
-ROOT="${AGENT_WORKSPACE_ROOT:-$(python3 -c 'import os,tempfile; print(os.path.join(tempfile.gettempdir(), "bonsai-agent"))')}"
+[ -z "${AGENT_COMPACT_THRESHOLD:-}" ] || [[ "$AGENT_COMPACT_THRESHOLD" =~ ^(0?\.[0-9]+|1(\.0*)?)$ ]] || { echo "ABORT: AGENT_COMPACT_THRESHOLD must be a number in (0, 1]"; exit 1; }
+[ -z "${AGENT_MAX_TURNS:-}" ] || [[ "$AGENT_MAX_TURNS" =~ ^[1-9][0-9]{0,4}$ ]] || { echo "ABORT: AGENT_MAX_TURNS must be a positive integer"; exit 1; }
+# macOS: the per-user temp dir resolves under /private/var/, where Hermes's file tools refuse to write, so use /tmp there
+ROOT="${AGENT_WORKSPACE_ROOT:-$(python3 -c 'import os,tempfile; t=tempfile.gettempdir(); t="/tmp" if os.path.realpath(t).startswith("/private/var/") else t; print(os.path.join(t, "bonsai-agent"))')}"
 case "$ROOT" in /*) ;; *) echo "ABORT: AGENT_WORKSPACE_ROOT must be an absolute path"; exit 1 ;; esac
 WORK_PARENT="$ROOT/$NAME"
 { [ -e "$WORK_PARENT" ] || [ -L "$WORK_PARENT" ]; } && { echo "ABORT: $WORK_PARENT exists; pick another name or workspace root"; exit 1; }
@@ -66,6 +84,39 @@ MODEL="${AGENT_MODEL:-$(python3 -c 'import json,sys; print(json.load(open(sys.ar
 grep -q "\"$MODEL\"" "$TMPM" || { echo "ABORT: $UP does not serve '$MODEL' (it serves: $(python3 -c 'import json,sys; print([m["id"] for m in json.load(open(sys.argv[1]))["data"]])' "$TMPM"))"; exit 1; }
 SERVED=$(curl -sf --max-time 10 "http://$UP/props" | python3 -c 'import json,sys; d=json.load(sys.stdin); g=d.get("default_generation_settings") or {}; n=int(g.get("n_ctx") or d.get("n_ctx") or 0); print(n//max(1,int(d.get("total_slots") or 1)))' 2>/dev/null || echo 0)
 CTX="${AGENT_CTX:-131072}"
+# Per-reply output cap. Hermes sends max_tokens from its config on every request, and a request's max_tokens overrides
+# the server's -n. Hermes also places compaction at threshold x (context - config max_tokens). Game mode makes all three
+# agree: the cap is written into the config as model.max_tokens and the proxy sets it as max_tokens on every request.
+# game16 (49152) with the config's threshold 0.93907518 compacts at 0.93907518 x (262144 - 49152) = ~200k tokens.
+# Where the cap comes from, first match wins: AGENT_MAX_TOKENS; the server's /props n_predict if positive; AGENT_N_PREDICT;
+# the -n of AGENT_PROFILE (game16 | game48, default game16) from game_profiles.sh, the same source start_agent_server.sh
+# uses. The demo's llama-server build reports n_predict -1 in /props whatever -n is, so with it the profile value is
+# used: start the runner with the same AGENT_PROFILE / AGENT_N_PREDICT as the server. Other modes: AGENT_MAX_TOKENS
+# rewrites the config value.
+MAXTOK="${AGENT_MAX_TOKENS:-}"; MAXTOK_SRC=""
+[ -z "$MAXTOK" ] || [[ "$MAXTOK" =~ ^[1-9][0-9]*$ ]] || { echo "ABORT: AGENT_MAX_TOKENS must be a positive integer"; exit 1; }
+if [ "${GAME_MAXTOK_FROM_SERVER:-0}" = 1 ]; then
+  PROPS_N=$(curl -sf --max-time 10 "http://$UP/props" | python3 -c 'import json,sys; d=json.load(sys.stdin); g=d.get("default_generation_settings") or {}; n=(g.get("params") or {}).get("n_predict", g.get("n_predict", -1)); print(n if isinstance(n,int) and n>0 else "")' 2>/dev/null || echo "")
+  if [ -n "$MAXTOK" ]; then
+    MAXTOK_SRC="AGENT_MAX_TOKENS"
+    if [ -n "$PROPS_N" ] && [ "$PROPS_N" != "$MAXTOK" ]; then
+      echo "note: the server reports -n $PROPS_N; AGENT_MAX_TOKENS=$MAXTOK is sent per request and overrides it"
+    fi
+  elif [ -n "$PROPS_N" ]; then
+    MAXTOK="$PROPS_N"; MAXTOK_SRC="server /props n_predict"
+  elif [ -n "${AGENT_N_PREDICT:-}" ]; then
+    [[ "$AGENT_N_PREDICT" =~ ^[1-9][0-9]*$ ]] || { echo "ABORT: AGENT_N_PREDICT must be a positive integer"; exit 1; }
+    MAXTOK="$AGENT_N_PREDICT"; MAXTOK_SRC="AGENT_N_PREDICT (server /props reports no -n)"
+  else
+    . "$A/game_profiles.sh"
+    MAXTOK=$(game_profile_n_predict "${AGENT_PROFILE:-game16}") || { echo "ABORT: unknown AGENT_PROFILE '${AGENT_PROFILE}' (game16 | game48), or set AGENT_MAX_TOKENS"; exit 2; }
+    MAXTOK_SRC="AGENT_PROFILE=${AGENT_PROFILE:-game16} -n from game_profiles.sh (server /props reports no -n)"
+  fi
+  echo "per-reply cap: $MAXTOK tokens (source: $MAXTOK_SRC)"
+  INJECT_MAXTOK="$MAXTOK"; CFG_MAXTOK="$MAXTOK"
+else
+  INJECT_MAXTOK=""; CFG_MAXTOK="$MAXTOK"
+fi
 [ "$SERVED" -ge "$CTX" ] || { echo "ABORT: server slot context $SERVED < declared $CTX (start the server with BONSAI_CTX>=$CTX or lower AGENT_CTX)"; exit 2; }
 mkdir -p "$DEMO_DIR/agent-runs"
 # Atomic creation prevents another invocation from claiming the same run between checks.
@@ -82,7 +133,10 @@ trap cleanup EXIT
 curl -sf --max-time 10 "http://$UP/props" > "$RUN/server-props.json"
 
 # 2. seed and (optionally) the wire proxy
-TRACE="${AGENT_TRACE:-0}"; SEED="${AGENT_SEED-42}"; EFFORT="${AGENT_EFFORT:-}"
+TRACE="${AGENT_TRACE:-0}"; SEED="${AGENT_SEED-42}"; EFFORT="${AGENT_EFFORT:-}"; PRESERVE="${AGENT_PRESERVE:-0}"
+# AGENT_PRESERVE=1: reasoning kept across turns. Hermes drops it from its history, so the proxy puts it back
+# (logproxy.py PRESERVE_REASONING) and the template is told to render it (preserve_thinking); that needs the proxy.
+[ "$PRESERVE" = 1 ] && TRACE=1
 INJECT='{}'; BASE="http://$UP/v1"
 if [ "$TRACE" = 1 ]; then
   PROXY_PORT=$(python3 -c 'import socket,random
@@ -90,9 +144,10 @@ for p in range(10000+random.randint(0,1500),13000):
     s=socket.socket()
     try: s.bind(("127.0.0.1",p)); s.close(); print(p); break
     except OSError: pass')
-  INJECT=$(SEED="$SEED" EFFORT="$EFFORT" python3 -c "import json,os; d={}; s=os.environ.get('SEED',''); e=os.environ.get('EFFORT','');
-d.update({'seed':int(s)} if s else {}); d.update({'chat_template_kwargs':{'reasoning_effort':e}} if e else {}); print(json.dumps(d))")
-  SEED="$SEED" EFFORT="$EFFORT" INJECT_BODY="$INJECT" python3 "$A/logproxy.py" "$PROXY_PORT" "$UPH" "$UPP" "$RUN/wire.jsonl" > "$RUN/proxy.log" 2>&1 &
+  INJECT=$(SEED="$SEED" EFFORT="$EFFORT" PRESERVE="$PRESERVE" MAXTOK="$INJECT_MAXTOK" python3 -c "import json,os; d={}; s=os.environ.get('SEED',''); e=os.environ.get('EFFORT','');
+k={'reasoning_effort':e} if e else {}; k.update({'preserve_thinking':True} if os.environ.get('PRESERVE')=='1' else {})
+d.update({'seed':int(s)} if s else {}); d.update({'chat_template_kwargs':k} if k else {}); m=os.environ.get('MAXTOK',''); d.update({'max_tokens':int(m)} if m else {}); print(json.dumps(d))")
+  SEED="$SEED" EFFORT="$EFFORT" INJECT_BODY="$INJECT" PRESERVE_REASONING="$PRESERVE" RESEED_REPEATS="${AGENT_RESEED:-1}" python3 "$A/logproxy.py" "$PROXY_PORT" "$UPH" "$UPP" "$RUN/wire.jsonl" > "$RUN/proxy.log" 2>&1 &
   echo $! > "$RUN/proxy.pid"; sleep 2
   curl -sf --max-time 10 "http://127.0.0.1:$PROXY_PORT/v1/models" >/dev/null || { echo "ABORT: proxy not relaying"; exit 3; }
   BASE="http://127.0.0.1:$PROXY_PORT/v1"
@@ -114,7 +169,11 @@ MADE_HOME=1
 [ "$HH" = "$RUN/home" ] || ln -s "$HH" "$RUN/home"
 [ -d "$DEMO_DIR/.hermes-agent/skills" ] && cp -a "$DEMO_DIR/.hermes-agent/skills" "$HH/skills"
 [ -d "$A/skills" ] && cp -a "$A/skills"/. "$HH/skills"/
-sed -e "s/^  default: .*/  default: ${MODEL}/" -e "s#base_url: http://localhost:[0-9]*/v1#base_url: ${BASE}#" -e "s/^  context_length: .*/  context_length: ${CTX}/" "$CFG" > "$HH/config.yaml"
+# non-game modes: the skateboard recordings ran at stock one-shot Hermes's 90 calls (their configs' 16/8 were never read);
+# with hermes_prism_oneshot_max_turns.patch the config value is honoured, so pin 90 to keep those runs reproducible
+[ "${GAME_MAXTOK_FROM_SERVER:-0}" = 1 ] || FORCE_TURNS="${AGENT_MAX_TURNS:-90}"
+[ -n "${AGENT_MAX_TURNS:-}" ] && FORCE_TURNS="$AGENT_MAX_TURNS"
+sed ${FORCE_TURNS:+-e "s/^  max_turns: [0-9]*/  max_turns: ${FORCE_TURNS}/"} ${AGENT_COMPACT_THRESHOLD:+-e "s/^  threshold: .*/  threshold: ${AGENT_COMPACT_THRESHOLD}/"} -e "s/^  default: .*/  default: ${MODEL}/" -e "s#base_url: http://localhost:[0-9]*/v1#base_url: ${BASE}#" -e "s/^  context_length: .*/  context_length: ${CTX}/" ${CFG_MAXTOK:+-e "s/^  max_tokens: .*/  max_tokens: ${CFG_MAXTOK}/"} "$CFG" > "$HH/config.yaml"
 
 # 4. Claim a fresh workspace atomically; never remove or reuse existing work.
 mkdir -p "$ROOT"
@@ -123,13 +182,14 @@ MADE_WORK=1
 WORK="$WORK_PARENT/workspace"; mkdir "$WORK"; ln -s "$WORK" "$RUN/workspace"
 [ -n "$SEED_DIR" ] && cp -a "$SEED_DIR"/. "$WORK"/ && rm -f "$WORK/TASK.md"
 cp "$TASK" "$WORK/TASK.md"
-{ echo "model=$MODEL"; echo "upstream=$UP"; echo "base_url=$BASE"; echo "trace=$TRACE"; echo "seed=${SEED:-none} ($([ "$TRACE" = 1 ] && echo injected-per-request || echo server -s))"; echo "inject=$INJECT"; echo "config=$(basename "$CFG")"; echo "declared_ctx=$CTX"; echo "server_ctx_per_slot=$SERVED"; echo "task=$TASK"; [ -n "$SEED_DIR" ] && echo "seeded_from=$SEED_DIR"; echo "hermes=$(git -C "$DEMO_DIR/.hermes-agent" rev-parse --short HEAD 2>/dev/null)"; echo "hermes_home=$HH"; echo "workspace=$WORK"; echo "agent_browser=$( { [ -x "$DEMO_DIR/.agent-browser/node_modules/.bin/agent-browser" ] && "$DEMO_DIR/.agent-browser/node_modules/.bin/agent-browser" --version; } 2>/dev/null || echo unpinned-npx)"; echo "started=$(date -u +%FT%TZ)"; } > "$RUN/run.txt"
+{ echo "model=$MODEL"; echo "upstream=$UP"; echo "base_url=$BASE"; echo "trace=$TRACE"; echo "preserve_reasoning=$PRESERVE"; echo "hermes_empty_recovery=${HERMES_EMPTY_RECOVERY:-off}"; echo "hermes_cut_recovery=$([ "${HERMES_PRISM_CUT_RECOVERY:-}" = 1 ] && echo on || echo off)"; echo "reseed_repeats=$([ "$TRACE" = 1 ] && [ "${AGENT_RESEED:-1}" != 0 ] && echo on || echo off)"; echo "seed=${SEED:-none} ($([ "$TRACE" = 1 ] && echo injected-per-request || echo server -s))"; echo "inject=$INJECT"; echo "config=$(basename "$CFG")"; echo "max_turns=$(sed -n "s/^  max_turns: \([0-9]*\).*/\1/p" "$HH/config.yaml")"; echo "compaction_threshold=$(sed -n "s/^  threshold: //p" "$HH/config.yaml")"; echo "declared_ctx=$CTX"; echo "max_tokens=${INJECT_MAXTOK:+$INJECT_MAXTOK per request (proxy), config }$(sed -n "s/^  max_tokens: //p" "$HH/config.yaml")"; [ -n "$MAXTOK_SRC" ] && echo "max_tokens_source=$MAXTOK_SRC"; echo "server_ctx_per_slot=$SERVED"; echo "task=$TASK"; [ -n "$SEED_DIR" ] && echo "seeded_from=$SEED_DIR"; echo "hermes=$(git -C "$DEMO_DIR/.hermes-agent" rev-parse --short HEAD 2>/dev/null)"; echo "hermes_home=$HH"; echo "workspace=$WORK"; echo "agent_browser=$( { [ -x "$DEMO_DIR/.agent-browser/node_modules/.bin/agent-browser" ] && "$DEMO_DIR/.agent-browser/node_modules/.bin/agent-browser" --version; } 2>/dev/null || echo unpinned-npx)"; echo "started=$(date -u +%FT%TZ)"; } > "$RUN/run.txt"
 
 # 5. launch Hermes detached; the task text is read from a file so it never sits in argv. The pinned
 #    agent-browser (install_hermes.sh) goes first on PATH so Hermes does not fall back to npx.
 [ -x "$DEMO_DIR/.agent-browser/node_modules/.bin/agent-browser" ] && export PATH="$DEMO_DIR/.agent-browser/node_modules/.bin:$PATH"
 cd "$WORK"
-HERMES_HOME="$HH" "$VENV/bin/python" "$A/daemonize.py" "$RUN/hermes.pid" "$RUN/stdout.log" "$RUN/stderr.log" \
+HERMES_HOME="$HH" HERMES_EMPTY_RECOVERY_LOG="$RUN/empty_recovery.jsonl" HERMES_PRISM_CUT_RECOVERY_LOG="$RUN/cut_recovery.jsonl" \
+  "$VENV/bin/python" "$A/daemonize.py" "$RUN/hermes.pid" "$RUN/stdout.log" "$RUN/stderr.log" \
   "$VENV/bin/python" "$A/hermes_z.py" "$WORK/TASK.md" -m "$MODEL" --provider custom -t file,terminal,coding,web,search,browser --yolo --cli
 # daemonize.py returns before Hermes execs: wait for the pid file, then require the process to survive a few seconds
 HPID=""; for _ in $(seq 1 50); do [ -s "$RUN/hermes.pid" ] && HPID=$(cat "$RUN/hermes.pid") && break; sleep 0.2; done

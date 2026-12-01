@@ -23,15 +23,16 @@ The 27B generation is a step change over the earlier 8B/4B/1.7B demos:
 
 | `BONSAI_FAMILY` / `BONSAI_MODEL` | Weights | Notes |
 |---|---|---|
-| `bonsai2` / `27B` (**default**) | GGUF 5.9-7.2 GB + mmproj 0.63 GB; MLX 2-bit 8.6 GB | The current generation and what plain `./setup.sh` installs. Two GGUF bands, **both requiring this demo's binaries**: `PTQ1_0` (1.75 bpw, 5.9 GB, densely packed trits, smallest) and `PQ2_0` (2.13 bpw, 7.2 GB, faster prompt processing, what the scripts download). Q2_0 is supported by current official llama.cpp with Bonsai 2 integration. MLX uses native Hadamard-aware mlx-vlm 0.7.8 from `.venv-vlm` for one-shot generation and serving, not the fork in `.venv` |
+| `bonsai25` / `27B` (**default**) | GGUF 5.8-7.0 GB + mmproj 0.59 GB; MLX 2-bit (text-only) | The agentic release of the 27B line and what plain `./setup.sh` installs: FP16-level tool calling and 90% of the FP16 agentic coding score (see the [whitepaper](bonsai-2-5-27b-whitepaper.pdf)). Same architecture and packings as Bonsai 2; every band also ships a `*-mtp.gguf` build with a built-in MTP draft head, which is what the scripts download (`PTQ1_0-mtp` 5.8 GB on CUDA-class GPUs, `PQ2_0-mtp` 7.0 GB elsewhere). The server drafts by default on CUDA/ROCm (~1.5-1.8x decode) and Metal (~1.1x); `BONSAI_SPECULATIVE=0` turns it off. Q2_0 runs on official llama.cpp b11556+. The MLX pack is text-only |
+| `bonsai2` / `27B` | GGUF 5.9-7.2 GB + mmproj 0.63 GB; MLX 2-bit 8.6 GB | The previous 27B generation (`BONSAI_FAMILY=bonsai2`). Two GGUF bands, **both requiring this demo's binaries**: `PTQ1_0` (1.75 bpw, 5.9 GB, densely packed trits, smallest) and `PQ2_0` (2.13 bpw, 7.2 GB, faster prompt processing, what the scripts download). Q2_0 is supported by official llama.cpp b11556 or newer. MLX uses native Hadamard-aware mlx-vlm 0.7.8 from `.venv-vlm` for one-shot generation and serving, not the fork in `.venv` |
 | `ternary` / `27B` (previous generation) | GGUF ~6.7-7.1 GB + mmproj 0.9 GB; MLX 2-bit ~7.9 GB | Superseded by `bonsai2`. Two GGUF formats since the mainline rebase (`prism-b10658+`): `PQ2_0` (group 128, 6.66 GiB, smallest/fastest where supported: CUDA, Metal, CPU, ROCm) and official `Q2_0` group 64 (`Ternary-Bonsai-27B-Q2_g64.gguf`, 7.05 GiB, adds Vulkan/SYCL); smaller sizes use `*-Q2_0_g64.gguf` naming. The scripts pick per backend. Legacy `*-Q2_0.gguf` files (no `g64`) only load on old `prism-v5` releases; new binaries refuse them with an error |
 | `bonsai` / `27B` | GGUF Q1_0 ~3.5 GB + mmproj 0.9 GB; MLX 1-bit ~4.8 GB | Smallest and fastest; fits on a modern iPhone without offloading |
 | `8B` / `4B` / `1.7B` (both families) | smaller | Text-only, no tools wiring, legacy tested flag set |
 
 ### Current runtime support
 
-Current official llama.cpp supports Bonsai 2 in Q2_0 with the merged model and
-Hadamard/sign-flip integration. PQ2_0 and PTQ1_0 still need our fork. Older engines
+Official llama.cpp supports Bonsai 2 in Q2_0 from release b11556, which merged the
+model and Hadamard/sign-flip integration. PQ2_0 and PTQ1_0 still need our fork. Older engines
 may recognize Q2_0 but miss the transforms; check the build when diagnosing gibberish.
 See [upstream support](README.md#upstream-support) instead of relying on old PR lists.
 
@@ -53,7 +54,7 @@ All extra args pass straight through the start scripts, e.g.
 
 | Knob | What it does | Trade-off |
 |---|---|---|
-| `BONSAI_SPECULATIVE=1` (env, `start_llama_server.sh` / `start_llama_server.ps1`) | **Experimental; previous-generation `ternary`/`bonsai` 27B only.** Automatic Bonsai 2 drafter selection is not configured here; its family launcher warns and runs without speculation. Loads the paired DSpark drafter for speculative decoding (`--spec-type draft-dspark`). Post-migration (`prism-b10658+`) the drafter is the converted `*dspark-dflash*` sidecar (~0.6 GiB; embedding/lm_head shared with the target — one-time conversion documented in SPECULATIVE.md). Measured on an L40S: ternary 27B 1.8-2.4x decode (2.06x blended), 1-bit 27B 1.4-1.75x (1.60x blended). Off by default. | The drafter path is stable and fast on CUDA. On Apple Silicon (Metal) it only pays off for ternary code/math (~1.2x) and is a net slowdown on chat/reasoning and for the 1-bit family, so do not recommend it on Macs. Disables cross-request prompt-cache reuse (every turn re-prefills) and forces single-slot (`-np 1`); worse for multi-turn and the agentic Open WebUI path, which is why it is server-only and opt-in. The prebuilt binaries include both the dspark-capable `llama-server` and the CLI one-shot `llama-speculative-simple`. Details: SPECULATIVE.md. |
+| `BONSAI_SPECULATIVE` (env, `start_llama_server.sh` / `start_llama_server.ps1`) | **Bonsai 2.5 (default family): built-in MTP drafting, ON by default on CUDA/ROCm (n-max 3, p-min 0.1; ~1.5-1.8x decode) and Metal (n-max 1, p-min 0.6; ~1.1x).** `0` disables; `1` forces it on Vulkan/CPU (unmeasured). No sidecar file; output matches plain decoding and prompt-cache reuse keeps working. Drafting adds a prompt pass, so prefill dips slightly; on long-prompt short-answer workloads compare with `BONSAI_SPECULATIVE=0`. Overrides: `BONSAI_SPEC_NMAX`, `BONSAI_SPEC_PMIN`. **Earlier families: `1` is experimental, previous-generation `ternary`/`bonsai` 27B only.** Automatic Bonsai 2 drafter selection is not configured; its family launcher warns and runs without speculation. Loads the paired DSpark drafter for speculative decoding (`--spec-type draft-dspark`). Post-migration (`prism-b10658+`) the drafter is the converted `*dspark-dflash*` sidecar (~0.6 GiB; embedding/lm_head shared with the target — one-time conversion documented in SPECULATIVE.md). Measured on an L40S: ternary 27B 1.8-2.4x decode (2.06x blended), 1-bit 27B 1.4-1.75x (1.60x blended). Off by default. | The drafter path is stable and fast on CUDA. On Apple Silicon (Metal) it only pays off for ternary code/math (~1.2x) and is a net slowdown on chat/reasoning and for the 1-bit family, so do not recommend it on Macs. Disables cross-request prompt-cache reuse (every turn re-prefills) and forces single-slot (`-np 1`); worse for multi-turn and the agentic Open WebUI path, which is why it is server-only and opt-in. The prebuilt binaries include both the dspark-capable `llama-server` and the CLI one-shot `llama-speculative-simple`. Details: SPECULATIVE.md. |
 | `BONSAI_KV4=1` (env, `start_llama_server.sh` only) | **Experimental.** Q4_0 (4-bit) KV cache, ~3.5x smaller KV memory. Optional quality booster: `./scripts/make_kv_bias.sh` builds a model-specific mean-centering bias (tiny calibration corpus is enough; users can pass their own text) that the server picks up automatically. | Memory tool, not a speed tool: decode is slightly slower than F16 KV. The 27B's hybrid attention already keeps KV small, so only reach for this at very long contexts on tight machines. The bias is calibrated with K-rotation off and the script/server handle the matching flags automatically; llama.cpp backend only. Details: KV-CACHE.md. |
 | `--reasoning-budget N` | Caps thinking at N tokens (default -1 = unlimited) | Middle ground; pair with `--reasoning-budget-message` |
 | `--image-max-tokens N` | Downscales images to ~N vision tokens (1 token ~ 32x32 px). Model allows ~4096 (=4.2 MP) | The scripts default this to **1024 on Metal / Vulkan / CPU** and leave CUDA/ROCm uncapped; override with `BONSAI_IMAGE_MAX_TOKENS` (0 = uncapped). Loses fine detail (small text / OCR) on large images; images under the cap are unaffected |
@@ -62,7 +63,8 @@ All extra args pass straight through the start scripts, e.g.
 | `BONSAI_CTX=N` (env) | Overrides the default context. The scripts default to a RAM-tiered size (8192 up to 131072 by machine memory) for predictable memory use; `0` (or unset) resolves to that same tiered size — it is *not* passed to llama.cpp as `-c 0` (which would use the model's full 262k training context and OOM constrained machines). Pass an explicit number to force full context | Bigger context = more KV memory at 64 KiB/token FP16; pair huge contexts with `BONSAI_KV4=1` |
 | `BONSAI_MMPROJ_CPU=1` (env, 27B) | Adds `--no-mmproj-offload` so the vision projector stays in system RAM instead of VRAM. Off by default | Frees ~0.9 GiB of VRAM for KV/context on tight cards; cost is a slower image prefill (CPU vision encode, tens of ms to seconds/image). Token generation and text-only requests are unaffected, so it's a good trade when images are occasional |
 | `--parallel N` | Server slots (default 4) | More slots = more concurrent users, same total context pool |
-| `BRAVE_API_KEY` (env, Open WebUI) | Makes a Brave Search MCP server available next to the preconfigured Hugging Face + DeepWiki ones | Needs `npm i -g @brave/brave-search-mcp-server`; skipped otherwise. Limited to web/news/summarizer (~2.9k tokens); its full tool set is ~29k (brave_place_search alone ~20k). Override with BONSAI_BRAVE_TOOLS. |
+| `BONSAI_WEB_SEARCH` (env, Open WebUI) | `auto` connects keyless Parallel Search MCP unless Brave credentials are configured; `parallel`, `brave`, or `none` override it | Search is connected but per-chat opt-in, so queries only reach the provider once a chat enables it; saved tool selections and access grants survive re-seeding. `none` removes the general-search connections. |
+| `BRAVE_API_KEY` (env, Open WebUI) | Selects Brave Search MCP in `auto` mode instead of Parallel | Needs `npm i -g @brave/brave-search-mcp-server`; skipped otherwise. Limited to web/news/summarizer (~2.9k tokens); its full tool set is ~29k (brave_place_search alone ~20k). Override with BONSAI_BRAVE_TOOLS. |
 | `BONSAI_CODE_INTERPRETER=0` (env, Open WebUI) | Disables the server-side Jupyter code interpreter (plots via matplotlib, data via pandas/numpy, market data via yfinance). On by default. | Off falls back to browser Pyodide: plots still work, but no yfinance/network. The Jupyter stack (`.venv-jupyter`) is built by setup.sh. |
 
 Thinking is extracted into `reasoning_content` by default (collapsible in UIs).
@@ -102,8 +104,9 @@ Everything below is per-conversation, in Settings, no server restart:
   prefix and llama-server reuses the cached prefix across new chats as long as the
   enabled set (and order) does not change. On slow hardware prefer a small fixed
   subset over toggling servers between chats. Same logic in the Open WebUI demo:
-  the servers are connected but not attached to the model - pick them per chat from
-  the tool menu, or add `server:mcp:<id>` to the model's toolIds to make one permanent.
+  Hugging Face, DeepWiki, and the web search server are connected but not attached
+  to the model - pick them per chat from the tool menu. Existing tool selections are
+  preserved across re-seeding.
 - **System message**: settable in Settings (useful to give the model a Bonsai identity).
   Can also be shipped as an admin default via `scripts/webui-config.json` (`systemMessage`).
 - (A Pyodide Python interpreter setting exists but is NOT implemented in the current
@@ -138,20 +141,27 @@ Full guide with entry examples: **TOOLS.md** (repo root). The essentials:
   defaults), or shipped for everyone via the `mcpServers` JSON-string in
   `scripts/webui-config.json` (`"enabled":true` = listed in the per-chat selector,
   chats still opt in individually; `"useProxy":true` for CORS-rejecting servers).
-- Open WebUI: edit `TOOL_SERVER_CONNECTIONS` in `scripts/start_openwebui.sh` and
+- Open WebUI: edit `TOOL_SERVER_CONNECTIONS` in `scripts/openwebui/mcp_servers.sh` and
   restart. Do NOT use the admin panel - `ENABLE_PERSISTENT_CONFIG=false` means panel
   edits are lost on restart; the script is the source of truth. For bearer tokens set
   `"auth_type":"bearer"` and inject the secret at runtime from an environment
   variable or a gitignored file (mirror the `.brave_key` handling below); never
   write a literal token into the tracked script. To attach a server to every chat,
-  add `server:mcp:<id>` to the model `toolIds` in `scripts/openwebui/seed_openwebui.py`
-  (mind the prompt-token table above).
+  edit the model's saved tool selection; defaults for new model records live in
+  `scripts/openwebui/seed_openwebui.py` (mind the prompt-token table above).
+
+**Open WebUI web search** connects keyless Parallel Search MCP when unconfigured,
+available but per-chat opt-in, so no query reaches parallel.ai until a chat turns it
+on; `BONSAI_WEB_SEARCH=none` removes the connection. The search-only endpoint
+(`search.parallel.ai/mcp`) is deliberate: free, no account, just `web_search` and
+`web_fetch`. A configured Brave key keeps Brave selected, with no fallback if its
+bridge is unavailable. Existing saved selections are kept.
 
 **Optional web search (Brave)** - needs a Brave Search API key; the key stays local
 (never committed). Install the bridge once: `npm i -g @brave/brave-search-mcp-server`.
 - Open WebUI: put the key in a gitignored `.brave_key` file (or `BRAVE_API_KEY` env)
   and run `start_openwebui.sh` - it auto-starts the bridge on 127.0.0.1:8001 and adds
-  the `brave` MCP (per-chat opt-in). Tell the user this is how they get web search.
+  the `brave` MCP (connected, per-chat opt-in; existing selections are kept).
 - llama-server webui: no auto-bridge (out-of-box only). Run the bridge yourself
   (`BRAVE_API_KEY=... brave-search-mcp-server --transport http --host 127.0.0.1 --port 8001`)
   and add `http://127.0.0.1:8001/mcp` in Settings -> MCP Client. See TOOLS.md.

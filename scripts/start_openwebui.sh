@@ -53,7 +53,7 @@ case "$BONSAI_HOST" in
         ;;
 esac
 
-if [ "$BONSAI_BACKEND" = "mlx" ] && [ "$BONSAI_FAMILY" = "bonsai2" ]; then
+if [ "$BONSAI_BACKEND" = "mlx" ] && bonsai2_gen; then
     require_bonsai2_mlx_vlm "$(resolve_demo_dir)"
 fi
 
@@ -181,9 +181,11 @@ else
         # 27B: --jinja enables native OpenAI-style tool calling; --mmproj
         # enables image input; reference-demo sampling. The 27B is a thinking
         # model and thinking stays on. Older sizes keep their tested flag set.
-        # Sampling matches start_llama_server.sh: Bonsai 2 uses the model card's
-        # values, the earlier families keep the profile they were tested on.
-        if [ "$BONSAI_FAMILY" = "bonsai2" ]; then
+        # Sampling matches start_llama_server.sh: Bonsai 2.5 and 2 use their
+        # model cards' values, the earlier families keep their tested profile.
+        if [ "$BONSAI_FAMILY" = "bonsai25" ]; then
+            _SAMPLING="--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0"
+        elif [ "$BONSAI_FAMILY" = "bonsai2" ]; then
             _SAMPLING="--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.05"
         else
             _SAMPLING="--temp 0.7 --top-p 0.95 --top-k 20 --min-p 0"
@@ -233,7 +235,7 @@ if [ "$BONSAI_BACKEND" = "mlx" ]; then
         reject_unverified_bonsai2_mlx_server "$MLX_PORT"
         _MLX_PREEXISTING=true
         info "MLX server already running on port $MLX_PORT"
-    elif [ -d "$DEMO_DIR/$MLX_MODEL_DIR" ] && { [ "$BONSAI_FAMILY" = "bonsai2" ] || python -c "import mlx_lm" 2>/dev/null; }; then
+    elif [ -d "$DEMO_DIR/$MLX_MODEL_DIR" ] && { bonsai2_gen || python -c "import mlx_lm" 2>/dev/null; }; then
         step "Starting MLX server on port $MLX_PORT (${BONSAI_DISPLAY}) ..."
         export HF_HOME="$DEMO_DIR/.hf_cache"
         mkdir -p "$HF_HOME/hub"
@@ -242,7 +244,7 @@ if [ "$BONSAI_BACKEND" = "mlx" ]; then
         # Disable with BONSAI_MLX_VLM=0.
         _VLM_PY="$DEMO_DIR/.venv-vlm/bin/python"
         # The 27B is a thinking model and thinking stays on.
-        if [ "$BONSAI_MODEL" = "27B" ] && { [ "$BONSAI_FAMILY" = "ternary" ] || [ "$BONSAI_FAMILY" = "bonsai2" ]; } \
+        if [ "$BONSAI_MODEL" = "27B" ] && { [ "$BONSAI_FAMILY" = "ternary" ] || bonsai2_gen; } \
             && [ "${BONSAI_MLX_VLM:-1}" != "0" ] && [ -x "$_VLM_PY" ] \
             && "$_VLM_PY" -c "import mlx_vlm" 2>/dev/null; then
             _MLX_VISION=true
@@ -413,40 +415,10 @@ else
 fi
 export BONSAI_CODE_INTERPRETER_ON
 
-# ── MCP tool servers (same set as the hosted HF demo) ──
-# Hugging Face + DeepWiki are remote and keyless. Brave Search (web search) is
-# opt-in: provide a key via BRAVE_API_KEY (env) or a gitignored .brave_key file,
-# and install the bridge (npm i -g @brave/brave-search-mcp-server). The key stays
-# local - it is never committed. (ENABLE_PERSISTENT_CONFIG=false -> read every boot.)
-_ACCESS='"access_grants":[{"principal_type":"user","principal_id":"*","permission":"read"}]'
-_MCP_BRAVE=""
-BONSAI_MCP_IDS="huggingface,deepwiki"
-if [ -z "${BRAVE_API_KEY:-}" ] && [ -f "$DEMO_DIR/.brave_key" ]; then
-    BRAVE_API_KEY="$(tr -d '\r\n' < "$DEMO_DIR/.brave_key")"
-fi
-if [ -n "${BRAVE_API_KEY:-}" ]; then
-    export BRAVE_API_KEY
-    if command -v brave-search-mcp-server >/dev/null 2>&1; then
-        step "Starting Brave Search MCP bridge on 127.0.0.1:8001 ..."
-        # Limit to the search tools the demo needs. Brave's full tool set is ~29k
-        # tokens of schemas (brave_place_search alone is ~20k!); these three are
-        # ~2.9k. Override with BONSAI_BRAVE_TOOLS if you want a different set.
-        _brave_tools="${BONSAI_BRAVE_TOOLS:-brave_web_search brave_news_search brave_summarizer}"
-        # shellcheck disable=SC2086
-        brave-search-mcp-server --transport http --host 127.0.0.1 --port 8001 \
-            --enabled-tools $_brave_tools > "$_BRAVE_LOG" 2>&1 &
-        BG_PIDS="$BG_PIDS $!"
-        _MCP_BRAVE=',{"id":"brave","type":"mcp","url":"http://127.0.0.1:8001/mcp","path":"","auth_type":"none","key":"","config":{"enable":true,'$_ACCESS'},"info":{"id":"brave","name":"Brave Search","description":"Web search via Brave"}}'
-        BONSAI_MCP_IDS="$BONSAI_MCP_IDS,brave"
-    else
-        warn "BRAVE_API_KEY is set but brave-search-mcp-server is not installed - skipping Brave MCP."
-    fi
-fi
-export TOOL_SERVER_CONNECTIONS='[
-  {"id":"huggingface","type":"mcp","url":"https://huggingface.co/mcp","path":"","auth_type":"none","key":"","config":{"enable":true,'$_ACCESS'},"info":{"id":"huggingface","name":"Hugging Face","description":"Search models, datasets and Spaces on the HF Hub"}},
-  {"id":"deepwiki","type":"mcp","url":"https://mcp.deepwiki.com/mcp","path":"","auth_type":"none","key":"","config":{"enable":true,'$_ACCESS'},"info":{"id":"deepwiki","name":"DeepWiki","description":"Ask questions about any public GitHub repository"}}'"$_MCP_BRAVE"'
-]'
-export BONSAI_MCP_IDS
+# ── MCP tool servers: keyless search unless Brave is configured ──
+# Connected but per-chat opt-in, search included. BONSAI_WEB_SEARCH=parallel|brave
+# overrides automatic selection; none removes the search server entirely.
+. "$SCRIPT_DIR/openwebui/mcp_servers.sh"
 
 mkdir -p "$DATA_DIR"
 
@@ -477,6 +449,7 @@ _SEED_ARGS="--url http://localhost:$PORT"
             echo ""
             echo "  Demo tools seeded: weather, web fetch, SQL demo database."
             echo "  MCP servers available (per-chat opt-in): ${BONSAI_MCP_IDS}."
+            echo "  Web search: ${BONSAI_WEB_SEARCH_NOTE}"
             [ "$BONSAI_CODE_INTERPRETER_ON" = "1" ] && \
                 echo "  Code interpreter: Jupyter (plots, pandas/numpy, yfinance)."
             [ -n "$LOG_DIR" ] && \
